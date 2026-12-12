@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exposome-local"
+version = "0.1.0"
+description = "Local-first, uncertainty-aware personal environmental exposure from your own location history, built for Open Humans."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Indah Rohmayani" }]
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+openhumans = ["open-humans-api"]
+dev = ["pytest"]
+
+[project.scripts]
+exposome-local = "exposome_local.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
