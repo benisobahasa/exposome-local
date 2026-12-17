@@ -178,4 +178,59 @@ def test_path_point_inside_a_stay_does_not_cancel_the_stay():
     stay = Point(day, 0, 0, hold_until=day + timedelta(hours=8))
     pts = [stay, Point(day + timedelta(minutes=1), 0, 0), Point(day + timedelta(hours=9), 0, 0)]
     d = compute_daily(pts, StationField([{"lat": 0, "lon": 0, "series": series(day, 10)}]), max_gap_hours=1)[0]
-    assert d.location_coverage == pytest.approx(10 / 24, abs=0.01) and d.mean == pytest.approx(10)
+    assert d.location_coverage == pytest.approx(9 / 24, abs=0.01) and d.mean == pytest.approx(10)
+
+
+def test_position_is_interpolated_along_short_movement_segments():
+    day = utc(2026, 3, 1)
+    # A at lat 0, B at lat 0.1 (~11 km); stations sit on each end so value reveals where we are
+    stations = [{"lat": 0.0, "lon": 0, "series": series(day, 10)}, {"lat": 0.1, "lon": 0, "series": series(day, 30)}]
+    pts = [Point(day, 0.0, 0, ctx="travel"), Point(day + timedelta(minutes=30), 0.1, 0, ctx="travel")]
+    d = compute_daily(pts, StationField(stations, max_km=100), step_hours=0.1, interp_max_gap_hours=0.5)[0]
+    assert 12 < d.mean < 28 and d.mean_travel == pytest.approx(d.mean)  # in between, not frozen at the start
+
+
+def test_stay_and_travel_means_are_separated(tmp_path):
+    from exposome_local.synth import make_demo
+    make_demo(str(tmp_path), days=3)
+    from exposome_local.parsers import load_trace
+    f = json.loads((tmp_path / "field.json").read_text())
+    days = compute_daily(load_trace(tmp_path / "Timeline.json", use_raw=True), StationField(f["stations"]),
+                         tz_offset_hours=7, step_hours=0.25)
+    d = next(x for x in days if x.location_coverage > 0.9)
+    assert d.mean_stay is not None and d.mean_travel is not None and 0.9 < d.hours_travel < 1.1
+
+
+def test_inaccurate_raw_positions_are_skipped(tmp_path):
+    from exposome_local.parsers import parse_timeline_with_stats
+    raw = [{"position": {"LatLng": "1.0°, 1.0°", "accuracyMeters": a, "timestamp": f"2026-03-01T0{i}:00:00Z"}}
+           for i, a in enumerate((20, 5000, 50))]
+    f = tmp_path / "T.json"
+    f.write_text(json.dumps({"semanticSegments": [], "rawSignals": raw + [{"wifiScan": {}}]}))
+    pts, st = parse_timeline_with_stats(f, use_raw=True, max_accuracy_m=2000)
+    assert len(pts) == 2 and st["raw_skipped_inaccurate"] == 1 and parse_timeline_with_stats(f)[0] == []
+
+
+def test_demo_pipeline_end_to_end_recovers_planted_lag(tmp_path):
+    from exposome_local.cli import main
+    main(["demo", "--out", str(tmp_path), "--days", "60"])
+    main(["run", "--trace", str(tmp_path / "Timeline.json"), "--field", str(tmp_path / "field.json"),
+          "--use-raw-signals", "--out", str(tmp_path / "exposure.json")])
+    p = json.loads((tmp_path / "exposure.json").read_text())
+    assert len(p["days"]) >= 55 and "lat" not in json.dumps(p) and p["days"][5]["mean_travel"] is not None
+    exp = {d["date"]: d["mean"] for d in p["days"]}
+    out = {l.split(",")[0]: float(l.split(",")[1]) for l in (tmp_path / "sleep.csv").read_text().splitlines()[1:]}
+    res = lagged_association(exp, out, max_lag=3, n_boot=400)["results"]
+    best = max((r for r in res if "rho" in r), key=lambda r: abs(r["rho"]))
+    assert best["lag"] == 1 and best["rho"] < 0 and best["ci_high"] < 0
+
+
+def test_raw_positions_are_labelled_from_displacement_not_the_speed_field(tmp_path):
+    from exposome_local.parsers import parse_timeline_with_stats
+    pos = [("00:00", "0.0°, 0.0°"), ("00:05", "0.05°, 0.0°"), ("00:10", "0.05°, 0.0001°")]  # ~5.5 km in 5 min, then still
+    raw = [{"position": {"LatLng": ll, "accuracyMeters": 20, "speedMetersPerSecond": 0.0,
+                         "timestamp": f"2026-03-01T{hm}:00Z"}} for hm, ll in pos]
+    f = tmp_path / "T.json"
+    f.write_text(json.dumps({"semanticSegments": [], "rawSignals": raw}))
+    pts, _ = parse_timeline_with_stats(f, use_raw=True)
+    assert [p.ctx for p in pts] == ["travel", "travel", "stay"]

@@ -2,7 +2,7 @@
 
 Personal environmental exposure from **your own** location history, computed **on your device**, with an honest confidence level on every number, ready to join with your health data on [Open Humans](https://www.openhumans.org).
 
-> **Status: v0.1 research prototype (work in progress).** 15 automated tests pass. The Timeline parser has been run on one real Android export (one day: 17 segments, none failed), which exposed and fixed two bugs. **Not yet done:** a month of real exposure from real station data, a live test of the OpenAQ download and the Open Humans upload, and any accuracy validation. A one-month validation is under way; see [docs/VALIDATION.md](docs/VALIDATION.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: v0.3 research prototype.** The Timeline parser has been validated on one real Android export (one day, see [docs/VALIDATION_LOG.md](docs/VALIDATION_LOG.md)). Exposure computation is tested on synthetic data only (20 passing tests): it has **not** yet been checked against real station data over a full day or month, the OpenAQ fetcher has not been verified against live responses, and the Open Humans upload has **not** been tested against a live project. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What is verified, and what is not
 
@@ -32,6 +32,18 @@ exposome-local n1 --exposure exposure.json --outcome sleep.csv --max-lag 3
 ```
 
 `field.json` example: `{"type":"stations","pollutant":"pm25","units":"ug/m3","threshold":15,"stations":[{"lat":-6.2,"lon":106.8,"series":{"2026-03-01T00":21.4}}]}`. Library users can also use `GridField` and `ApparentTempField` (heat). The 15 µg/m³ example threshold follows the WHO 2021 24-hour PM2.5 guideline; verify before you rely on it.
+
+## Validation log (real data)
+
+- **2026-12-12:** first real Android Timeline export parsed (17 segments, 0 failed, 66 points, timezone auto-detected); two bugs found and fixed. Exposure over a full month is still pending. Details: [docs/VALIDATION_LOG.md](docs/VALIDATION_LOG.md).
+
+## Try it without any real data
+
+```bash
+exposome-local demo --out demo          # SYNTHETIC: fake place, invented stations, planted effect
+exposome-local run --trace demo/Timeline.json --field demo/field.json --use-raw-signals --out demo/exposure.json
+exposome-local n1 --exposure demo/exposure.json --outcome demo/sleep.csv --max-lag 3
+```
 
 ## Try it on real data
 

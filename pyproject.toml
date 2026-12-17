@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exposome-local"
-version = "0.1.0"
+version = "0.3.0"
 description = "Local-first, uncertainty-aware personal environmental exposure from your own location history, built for Open Humans."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .fields import haversine_km
+
 
 @dataclass(frozen=True)
 class Point:
@@ -21,6 +23,8 @@ class Point:
     lat: float
     lon: float
     hold_until: datetime | None = None  # known dwell: location valid until this time
+    accuracy_m: float | None = None  # reported horizontal accuracy (raw signals only)
+    ctx: str | None = None  # "stay" | "travel" | None (unknown)
 
 
 _DEG = re.compile(r"(-?\d+(?:\.\d+)?)\s*°?\s*,\s*(-?\d+(?:\.\d+)?)")
@@ -43,14 +47,14 @@ def _ts(v) -> datetime:
 
 
 def _from_segment(seg: dict) -> list[Point]:
-    out = [Point(_ts(p["time"]), *_latlng(p["point"])) for p in seg.get("timelinePath", [])]
+    out = [Point(_ts(p["time"]), *_latlng(p["point"]), ctx="travel") for p in seg.get("timelinePath", [])]
     if seg.get("visit"):
         lat, lon = _latlng(seg["visit"]["topCandidate"]["placeLocation"]["latLng"])
         end = _ts(seg["endTime"])
-        out += [Point(_ts(seg["startTime"]), lat, lon, hold_until=end), Point(end, lat, lon)]
+        out += [Point(_ts(seg["startTime"]), lat, lon, hold_until=end, ctx="stay"), Point(end, lat, lon, ctx="stay")]
     if seg.get("activity"):
         for k, tk in (("start", "startTime"), ("end", "endTime")):
-            out.append(Point(_ts(seg[tk]), *_latlng(seg["activity"][k]["latLng"])))
+            out.append(Point(_ts(seg[tk]), *_latlng(seg["activity"][k]["latLng"]), ctx="travel"))
     return out
 
 
@@ -69,19 +73,55 @@ def _from_timeline_objects(objs: list[dict]) -> list[Point]:
             loc, d = v["location"], v["duration"]
             end = _ts(d["endTimestamp"])
             lat, lon = loc["latitudeE7"] / 1e7, loc["longitudeE7"] / 1e7
-            out += [Point(_ts(d["startTimestamp"]), lat, lon, hold_until=end), Point(end, lat, lon)]
+            out += [Point(_ts(d["startTimestamp"]), lat, lon, hold_until=end, ctx="stay"), Point(end, lat, lon, ctx="stay")]
         elif "activitySegment" in o:
             a = o["activitySegment"]
             d, s, e = a["duration"], a["startLocation"], a["endLocation"]
-            out.append(Point(_ts(d["startTimestamp"]), s["latitudeE7"] / 1e7, s["longitudeE7"] / 1e7))
-            out.append(Point(_ts(d["endTimestamp"]), e["latitudeE7"] / 1e7, e["longitudeE7"] / 1e7))
+            out.append(Point(_ts(d["startTimestamp"]), s["latitudeE7"] / 1e7, s["longitudeE7"] / 1e7, ctx="travel"))
+            out.append(Point(_ts(d["endTimestamp"]), e["latitudeE7"] / 1e7, e["longitudeE7"] / 1e7, ctx="travel"))
     return out
+
+
+def _classify_by_movement(pts: list[Point], max_dt_s: float = 900.0, travel_ms: float = 1.5) -> list[Point]:
+    """Label raw positions stay/travel from displacement between neighbours.
+
+    The export's own speed field was all zeros in the first real file, so it is not used.
+    """
+    def speed(a: Point, b: Point):
+        dt = (b.t - a.t).total_seconds()
+        return None if dt <= 0 or dt > max_dt_s else haversine_km(a.lat, a.lon, b.lat, b.lon) * 1000 / dt
+
+    out = []
+    for i, p in enumerate(pts):
+        v = speed(pts[i - 1], p) if i else None
+        if v is None and i + 1 < len(pts):
+            v = speed(p, pts[i + 1])
+        out.append(p if v is None else Point(p.t, p.lat, p.lon, p.hold_until, p.accuracy_m, "travel" if v > travel_ms else "stay"))
+    return out
+
+
+def _from_raw_signals(raw: list, max_accuracy_m: float) -> tuple[list[Point], int]:
+    """rawSignals[].position entries; positions less accurate than max_accuracy_m are skipped."""
+    out, skipped = [], 0
+    for r in raw:
+        pos = r.get("position") if isinstance(r, dict) else None
+        if not pos:
+            continue
+        try:
+            acc = pos.get("accuracyMeters")
+            if acc is not None and acc > max_accuracy_m:
+                skipped += 1
+                continue
+            out.append(Point(_ts(pos["timestamp"]), *_latlng(pos["LatLng"]), accuracy_m=acc))
+        except (KeyError, ValueError, TypeError):
+            skipped += 1
+    return _classify_by_movement(sorted(out, key=lambda p: p.t)), skipped
 
 
 def _sorted(pts: list[Point]) -> list[Point]:
     # Ties are common in real exports (an activity ends exactly when the next visit starts).
-    # Put the point that carries a known dwell last so 'latest point at or before t' keeps the dwell.
-    return sorted(set(pts), key=lambda p: (p.t, p.hold_until is not None))
+    # Put the point that carries a known dwell last, and travel after stay, so the later segment wins a tie.
+    return sorted(set(pts), key=lambda p: (p.t, p.hold_until is not None, p.ctx == "travel"))
 
 
 def detect_tz_offset(path) -> float | None:
@@ -99,7 +139,7 @@ def detect_tz_offset(path) -> float | None:
 _KINDS = ("visit", "activity", "timelinePath", "timelineMemory")
 
 
-def parse_timeline_with_stats(path) -> tuple[list[Point], dict]:
+def parse_timeline_with_stats(path, use_raw: bool = False, max_accuracy_m: float = 2000.0) -> tuple[list[Point], dict]:
     """Like parse_timeline, but never aborts on a bad segment and reports what it saw.
 
     Real exports differ by device and app version; the stats tell you what was skipped.
@@ -133,12 +173,16 @@ def parse_timeline_with_stats(path) -> tuple[list[Point], dict]:
         if not got:
             stats["empty_segments"] += 1
         pts += got
+    if use_raw and isinstance(data, dict):
+        raw, skipped = _from_raw_signals(data.get("rawSignals", []), max_accuracy_m)
+        pts += raw
+        stats["raw_used"], stats["raw_skipped_inaccurate"] = len(raw), skipped
     return _sorted(pts), stats
 
 
-def parse_timeline(path) -> list[Point]:
+def parse_timeline(path, use_raw: bool = False) -> list[Point]:
     """New on-device Timeline.json (semanticSegments or bare list), legacy Records.json, legacy semantic files."""
-    pts, stats = parse_timeline_with_stats(path)
+    pts, stats = parse_timeline_with_stats(path, use_raw)
     if stats["failed_segments"]:
         warnings.warn(f"{stats['failed_segments']} segments could not be parsed: {stats['errors']}")
     return pts
@@ -154,7 +198,7 @@ def parse_gpx(path) -> list[Point]:
     return _sorted(pts)
 
 
-def load_trace(path) -> list[Point]:
+def load_trace(path, use_raw: bool = False) -> list[Point]:
     """A Timeline JSON, a .gpx file, or a folder of .gpx files (e.g. one GPSLogger file per day)."""
     p = Path(path)
     if p.is_dir():
@@ -162,4 +206,4 @@ def load_trace(path) -> list[Point]:
         if not files:
             raise ValueError(f"no .gpx files in {p}")
         return _sorted([pt for f in files for pt in parse_gpx(f)])
-    return parse_gpx(p) if p.suffix.lower() == ".gpx" else parse_timeline(p)
+    return parse_gpx(p) if p.suffix.lower() == ".gpx" else parse_timeline(p, use_raw)
